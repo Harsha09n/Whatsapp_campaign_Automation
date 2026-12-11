@@ -32,6 +32,7 @@ BROWSER_CHANNEL = "msedge"   # use "chrome" if you prefer Chrome
 
 FEE = "₹999"            # confirm this matches the real fee
 DEADLINE_DAYS = 2       # application deadline = run date + this many days
+DEBUG = False
 
 MESSAGE = """Dear {name},
 
@@ -57,21 +58,25 @@ Team Exposys Data Labs
 Website: www.exposysdata.com | www.exposysdata.in
 Contact: +91 77952 07065 / +91 78920 53145"""
 
-OUTGOING = """() => [...document.querySelectorAll('.message-out')].map(
-    bubble => bubble.closest('[data-id]')?.getAttribute('data-id')
-        || bubble.querySelector('[data-id]')?.getAttribute('data-id')
-).filter(Boolean)"""
-
-WAIT_FOR_SEND = r"""({previous, marker}) => {
-    const normalize = text => text.replace(/\s+/g, ' ').trim();
+SNAPSHOT = r"""(marker) => {
+    const norm = t => (t || '').replace(/\s+/g, ' ').trim();
     const composer = document.querySelector('footer [contenteditable="true"]');
-    const composerEmpty = !composer || normalize(composer.innerText) === '';
-    return [...document.querySelectorAll('.message-out')].some(bubble => {
-        const id = bubble.closest('[data-id]')?.getAttribute('data-id')
-            || bubble.querySelector('[data-id]')?.getAttribute('data-id');
-        if (!id || previous.includes(id)) return false;
-        return composerEmpty || normalize(bubble.innerText).includes(marker);
-    });
+    const main = document.querySelector('#main');
+    let markerCount = 0, icons = 0;
+    if (main) {
+        const clone = main.cloneNode(true);
+        clone.querySelectorAll('footer').forEach(n => n.remove());
+        markerCount = norm(clone.textContent).split(marker).length - 1;
+        icons = main.querySelectorAll(
+            '[data-icon="msg-time"], [data-icon^="msg-check"], [data-icon^="msg-dblcheck"]'
+        ).length;
+    }
+    const ids = [...document.querySelectorAll('[data-id^="true_"]')]
+        .map(e => e.getAttribute('data-id'));
+    return {
+        composer: composer ? norm(composer.innerText).length : -1,
+        ids, markerCount, icons, hasMain: !!main,
+    };
 }"""
 
 NAME_LABELS = {
@@ -327,29 +332,68 @@ def launch_browser(playwright):
     )
 
 
+def snapshot(page, marker):
+    return page.evaluate(SNAPSHOT, marker)
+
+
 def open_draft(page, phone, message):
+    """Open the draft and return a baseline snapshot to compare against."""
     query = urlencode({"phone": phone, "text": message})
     page.goto(f"https://web.whatsapp.com/send?{query}", wait_until="domcontentloaded")
     composer = page.locator('footer [contenteditable="true"]').last
     composer.wait_for(state="visible", timeout=90_000)
-    page.wait_for_timeout(2000)  # let the chat history finish loading
-    return page.evaluate(OUTGOING)
+    marker = " ".join(message.splitlines()[0].split())   # "Dear <name>,"
+    baseline = None
+    for _ in range(10):                      # wait until the draft text is filled in
+        page.wait_for_timeout(1000)
+        baseline = snapshot(page, marker)
+        if baseline["composer"] > 0:
+            break
+    baseline["marker"] = marker
+    if DEBUG:
+        print(f"  [debug] baseline: {baseline}")
+    return baseline
 
 
-def wait_for_send(page, previous, name, timeout=SEND_TIMEOUT):
-    """True once a new outgoing message appears. False on timeout or if the
-    window is closed first."""
-    marker = " ".join(f"Dear {name},".split())
-    for _ in range(timeout):
+def wait_for_send(page, baseline, name, timeout=SEND_TIMEOUT):
+    """True once a send is detected. False on timeout or if the window closes."""
+    marker = baseline["marker"]
+    empty_polls = 0
+    for second in range(timeout):
         if page.is_closed():
             return False
         try:
-            if page.evaluate(WAIT_FOR_SEND, {"previous": previous, "marker": marker}):
-                return True
-            page.wait_for_timeout(1000)
-        except Error:
+            now = snapshot(page, marker)
+        except Error as exc:
             if page.is_closed():
                 return False
+            if DEBUG:
+                print(f"  [debug] snapshot error: {exc}")
+            page.wait_for_timeout(1000)
+            continue
+
+        if DEBUG and second % 3 == 0:
+            print(f"  [debug] {now}")
+
+        reason = None
+        if set(now["ids"]) - set(baseline["ids"]):
+            reason = "new outgoing message"
+        elif now["markerCount"] > baseline["markerCount"]:
+            reason = "message text appeared in chat"
+        elif now["icons"] > baseline["icons"]:
+            reason = "new delivery tick"
+
+        if baseline["composer"] > 0 and now["composer"] == 0:
+            empty_polls += 1
+        else:
+            empty_polls = 0
+        if reason is None and empty_polls >= 3:
+            reason = "draft box emptied"
+
+        if reason:
+            print(f"Send detected ({reason}).")
+            return True
+        page.wait_for_timeout(1000)
     return False
 
 
@@ -421,14 +465,14 @@ def run(path, setup, batch):
                 try:
                     page = context.pages[0] if context.pages else context.new_page()
                     try:
-                        previous = open_draft(page, phone, message)
+                        baseline = open_draft(page, phone, message)
                     except Error:
                         print("The chat did not load. Marked as Failed.")
                         status = "failed"
                     else:
                         print("Click Send in WhatsApp. It is detected automatically.")
-                        if wait_for_send(page, previous, name):
-                            print("Send detected. Closing browser...")
+                        if wait_for_send(page, baseline, name):
+                            print("Closing browser...")
                             let_delivery_finish(page)
                             status = "sent"
                         else:
@@ -451,6 +495,7 @@ def run(path, setup, batch):
 
 
 def main():
+    global DEBUG
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--file", type=Path, default=DEFAULT_EXCEL)
     parser.add_argument("--setup", action="store_true", help="Sign in to WhatsApp Web once.")
@@ -461,7 +506,11 @@ def main():
     )
     parser.add_argument("--batch", type=int, default=BATCH_LIMIT,
                         help=f"Contacts to process this run (default {BATCH_LIMIT}).")
+    parser.add_argument("--debug", action="store_true",
+                        help="Print what the send detector sees every few seconds.")
     args = parser.parse_args()
+    DEBUG = args.debug
+
     try:
         if args.resolve or args.report:
             STATE.mkdir(exist_ok=True)

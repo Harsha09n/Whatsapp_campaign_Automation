@@ -2,7 +2,7 @@
 
 For each contact: open a fresh browser, load the draft, wait for you to click
 Send, detect the send automatically, record it, close the browser, move on.
-Results are written to an Excel report (Sent / Pending / Failed / To Be Sent).
+Contacts left Pending are retried first. Results go to an Excel report.
 """
 
 import argparse
@@ -28,6 +28,7 @@ DAILY_LIMIT = 30
 BATCH_LIMIT = 10
 SEND_DELAY = 6
 SEND_TIMEOUT = 180      # seconds to wait for you to click Send
+MAX_LOAD_FAILURES = 2   # stop the batch after this many chats in a row fail to load
 BROWSER_CHANNEL = "msedge"   # use "chrome" if you prefer Chrome
 
 FEE = "₹999"            # confirm this matches the real fee
@@ -217,9 +218,11 @@ def initialize_report(db):
             db.execute("ALTER TABLE outreach ADD COLUMN name TEXT")
         if "sent_at" not in columns:
             db.execute("ALTER TABLE outreach ADD COLUMN sent_at TEXT")
+        if "draft" not in columns:
+            db.execute("ALTER TABLE outreach ADD COLUMN draft TEXT")
 
 
-def reserve(db, phone, day, name):
+def reserve(db, phone, day, name, message):
     with db:
         db.execute("BEGIN IMMEDIATE")
         if db.execute("SELECT 1 FROM outreach WHERE phone = ?", (phone,)).fetchone():
@@ -230,10 +233,17 @@ def reserve(db, phone, day, name):
         if count >= DAILY_LIMIT:
             return "limit"
         db.execute(
-            "INSERT INTO outreach (phone, day, status, name) VALUES (?, ?, 'pending', ?)",
-            (phone, day, name),
+            "INSERT INTO outreach (phone, day, status, name, draft) "
+            "VALUES (?, ?, 'pending', ?, ?)",
+            (phone, day, name, message),
         )
     return "ready"
+
+
+def release(db, phone):
+    """Delete a reservation so the contact can be offered again on a later run."""
+    with db:
+        db.execute("DELETE FROM outreach WHERE phone = ?", (phone,))
 
 
 def set_status(db, phone, status):
@@ -421,9 +431,73 @@ def close_browser(context):
         pass
 
 
+def diagnose_page(page, phone):
+    """Return (reason, detail) explaining why the chat did not load."""
+    try:
+        text = " ".join(page.get_by_role("dialog").all_inner_texts()).lower()
+    except Error:
+        return "stuck", "the page could not be read"
+    try:
+        folder = STATE / "failures"
+        folder.mkdir(exist_ok=True)
+        page.screenshot(path=str(folder / f"{datetime.now():%Y%m%d_%H%M%S}_{phone[-4:]}.png"))
+    except (OSError, Error):
+        pass
+    if any(p in text for p in ("invalid phone", "shared via url is invalid",
+                               "not on whatsapp", "isn't on whatsapp")):
+        return "invalid", "this number is not on WhatsApp"
+    if any(k in text for k in ("restrict", "spam", "unusual", "temporarily",
+                               "try again later", "banned")):
+        return "restricted", "WhatsApp is showing a limit or restriction notice"
+    try:
+        logged_out = "qr code" in text or page.get_by_text(
+            "Log in with phone number", exact=True).count() > 0
+    except Error:
+        logged_out = False
+    if logged_out:
+        return "logged_out", "WhatsApp is logged out. Run --setup again"
+    return "stuck", "the chat never opened (see the screenshot in .whatsapp_state/failures)"
+
+
+def attempt_send(playwright, db, phone, name, message, check_existing=False):
+    """Open the draft in a fresh browser, wait for the send, close the browser.
+
+    Returns (status, problem): status is sent/pending/failed, and problem is
+    None, invalid, restricted, logged_out or stuck. With check_existing (used
+    for retries), a greeting already in the chat counts as sent, not resent."""
+    status, problem = "pending", None
+    context = launch_browser(playwright)
+    try:
+        page = context.pages[0] if context.pages else context.new_page()
+        try:
+            baseline = open_draft(page, phone, message)
+        except Error:
+            problem, detail = diagnose_page(page, phone)
+            print(f"The chat did not load: {detail}.")
+            if problem == "invalid":
+                status = "failed"
+        else:
+            if check_existing and baseline["markerCount"] > 0:
+                print("The message is already in the chat. Recorded as Sent (not resent).")
+                status = "sent"
+            else:
+                print("Click Send in WhatsApp. It is detected automatically.")
+                if wait_for_send(page, baseline, name):
+                    print("Closing browser...")
+                    status = "sent"
+                    set_status(db, phone, status)
+                    let_delivery_finish(page)
+                else:
+                    print("No send detected. Closing browser...")
+    finally:
+        close_browser(context)
+        print("Browser closed.")
+    return status, problem
+
+
 # ------------------------------------------------------------------ commands
 
-def run(path, setup, batch):
+def run(path, setup, batch, include_pending=True):
     STATE.mkdir(exist_ok=True)
     with sync_playwright() as playwright:
         if setup:
@@ -446,52 +520,199 @@ def run(path, setup, batch):
         with closing(sqlite3.connect(STATE / "outreach.db")) as db:
             initialize_report(db)
             export_report(db, contacts)
-            sent = 0
-            for phone, name in contacts.items():
-                if sent >= batch:
-                    break
-                result = reserve(db, phone, date.today().isoformat(), name)
-                if result == "skip":
-                    continue
-                if result == "limit":
-                    print(f"The daily limit of {DAILY_LIMIT} has been reached.")
-                    break
-                export_report(db, contacts)
-                message = MESSAGE.format(name=name, fee=FEE, deadline=deadline)
-                print(f"\nDraft {sent + 1}/{batch} for {name} (ending {phone[-4:]}).")
 
-                status = "pending"
-                context = launch_browser(playwright)
-                try:
-                    page = context.pages[0] if context.pages else context.new_page()
-                    try:
-                        baseline = open_draft(page, phone, message)
-                    except Error:
-                        print("The chat did not load. Marked as Failed.")
-                        status = "failed"
+            # Queue: pending contacts first (with their saved draft), then new ones.
+            queue = []
+            if include_pending:
+                rows = db.execute(
+                    "SELECT phone, name, draft FROM outreach "
+                    "WHERE status = 'pending' ORDER BY rowid"
+                ).fetchall()
+                for phone, name, draft in rows:
+                    if draft:
+                        queue.append((phone, name or "Student", draft, True))
                     else:
-                        print("Click Send in WhatsApp. It is detected automatically.")
-                        if wait_for_send(page, baseline, name):
-                            print("Closing browser...")
-                            let_delivery_finish(page)
-                            status = "sent"
-                        else:
-                            print("No send detected. Closing browser...")
-                finally:
-                    close_browser(context)
-                    print("Browser closed.")
+                        print(f"Ending {phone[-4:]} is pending but has no saved draft. "
+                              "Check the chat, then use --resolve sent or unsent.")
+                print(f"{len(queue)} pending contact(s) will be retried first.")
+            queue += [(phone, name, None, False) for phone, name in contacts.items()]
 
-                set_status(db, phone, status)
+            sent = opened = failures_in_row = 0
+            for phone, name, saved, is_retry in queue:
+                if opened >= batch:
+                    break
+                day = date.today().isoformat()
+
+                if is_retry:
+                    message = saved
+                    with db:
+                        db.execute("BEGIN IMMEDIATE")
+                        count = db.execute(
+                            "SELECT COUNT(*) FROM outreach WHERE day = ? AND phone <> ?",
+                            (day, phone),
+                        ).fetchone()[0]
+                        if count >= DAILY_LIMIT:
+                            print(f"The daily limit of {DAILY_LIMIT} has been reached.")
+                            break
+                        db.execute(
+                            "UPDATE outreach SET day = ? WHERE phone = ? AND status = 'pending'",
+                            (day, phone),
+                        )
+                else:
+                    message = MESSAGE.format(name=name, fee=FEE, deadline=deadline)
+                    result = reserve(db, phone, day, name, message)
+                    if result == "skip":
+                        continue
+                    if result == "limit":
+                        print(f"The daily limit of {DAILY_LIMIT} has been reached.")
+                        break
+
                 export_report(db, contacts)
+                opened += 1
+                label = "Retry" if is_retry else "Draft"
+                print(f"\n{label} {opened}/{batch} for {name} (ending {phone[-4:]}).")
+
+                try:
+                    status, problem = attempt_send(
+                        playwright, db, phone, name, message, check_existing=is_retry
+                    )
+                except Error:
+                    if not is_retry:
+                        release(db, phone)
+                        export_report(db, contacts)
+                    raise
+
+                if problem in ("stuck", "restricted", "logged_out") and not is_retry:
+                    release(db, phone)          # free the number for a later run
+                    status = None
+                elif status != "sent":
+                    set_status(db, phone, status)
+                export_report(db, contacts)
+
+                if problem in ("restricted", "logged_out"):
+                    failures_in_row = MAX_LOAD_FAILURES
+                elif problem == "stuck":
+                    failures_in_row += 1
+                else:
+                    failures_in_row = 0
+
                 if status == "sent":
                     sent += 1
                     print(f"Recorded {sent}/{batch}.")
-                    if sent < batch:
+                    if opened < batch:
                         print("Loading next contact...")
                         time.sleep(SEND_DELAY)
                 elif status == "pending":
-                    print("Left as Pending. Check the chat, then use --resolve sent or unsent.")
+                    print("Left as Pending. It will be retried on the next run.")
+                if failures_in_row >= MAX_LOAD_FAILURES:
+                    print("Stopping the batch. Check the WhatsApp Web notice and your "
+                          "phone before retrying.")
+                    break
             print(f"\nSends recorded this run: {sent}")
+
+
+def retry_pending(batch, contacts=None):
+    """Retry only the pending drafts, reusing each saved draft for duplicate checks."""
+    STATE.mkdir(exist_ok=True)
+    with closing(sqlite3.connect(STATE / "outreach.db")) as db:
+        initialize_report(db)
+        pending = db.execute(
+            "SELECT phone, name, draft FROM outreach WHERE status = 'pending' ORDER BY rowid"
+        ).fetchall()
+        if not pending:
+            print("No pending contacts.")
+            return
+
+        done = failures_in_row = 0
+        with sync_playwright() as playwright:
+            for phone, name, message in pending[:batch]:
+                if not message:
+                    print(f"Ending {phone[-4:]} has no saved draft. "
+                          "Verify it manually before resolving.")
+                    continue
+                day = date.today().isoformat()
+                with db:
+                    db.execute("BEGIN IMMEDIATE")
+                    count = db.execute(
+                        "SELECT COUNT(*) FROM outreach WHERE day = ? AND phone <> ?",
+                        (day, phone),
+                    ).fetchone()[0]
+                    if count >= DAILY_LIMIT:
+                        print(f"The daily limit of {DAILY_LIMIT} has been reached.")
+                        break
+                    db.execute(
+                        "UPDATE outreach SET day = ? WHERE phone = ? AND status = 'pending'",
+                        (day, phone),
+                    )
+                print(f"\nRetry for {name or 'Student'} (ending {phone[-4:]}).")
+                status, problem = attempt_send(
+                    playwright, db, phone, name or "Student", message, check_existing=True
+                )
+                if status != "sent":
+                    set_status(db, phone, status)
+                export_report(db, contacts)
+
+                if problem in ("restricted", "logged_out"):
+                    failures_in_row = MAX_LOAD_FAILURES
+                elif problem == "stuck":
+                    failures_in_row += 1
+                else:
+                    failures_in_row = 0
+                if status == "sent":
+                    done += 1
+                if failures_in_row >= MAX_LOAD_FAILURES:
+                    print("Stopping the batch. Check the WhatsApp Web notice before retrying.")
+                    break
+                time.sleep(SEND_DELAY)
+        print(f"\nPending contacts resolved as sent this run: {done}")
+
+
+def preview(path, batch):
+    """Dry run: show who would be messaged and what the message says."""
+    deadline = current_deadline()
+    contacts = read_contacts(path)
+    if not contacts:
+        print("No valid contacts found.")
+        return
+
+    logged = {}
+    today_count = 0
+    db_path = STATE / "outreach.db"
+    if db_path.is_file():
+        with closing(sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True)) as db:
+            try:
+                logged = dict(db.execute("SELECT phone, status FROM outreach"))
+                today_count = db.execute(
+                    "SELECT COUNT(*) FROM outreach WHERE day = ?",
+                    (date.today().isoformat(),),
+                ).fetchone()[0]
+            except sqlite3.Error:
+                pass
+
+    todo = [(p, n) for p, n in contacts.items() if p not in logged]
+    capacity = max(0, DAILY_LIMIT - today_count)
+    this_run = todo[:min(batch, capacity)]
+
+    counts = {}
+    for status in logged.values():
+        counts[status] = counts.get(status, 0) + 1
+    print(f"Valid contacts in file : {len(contacts)}")
+    print(f"Already sent           : {counts.get('sent', 0)}")
+    print(f"Pending / failed       : {counts.get('pending', 0)} / {counts.get('failed', 0)}")
+    print(f"Still to be sent       : {len(todo)}")
+    print(f"Daily limit used today : {today_count}/{DAILY_LIMIT}")
+    print(f"Application deadline   : {deadline}")
+    print(f"This run would open    : {len(this_run)} draft(s)\n")
+
+    for number, (phone, name) in enumerate(this_run, 1):
+        print(f"  {number}. {name} (ending {phone[-4:]})")
+
+    if this_run:
+        first = this_run[0][1]
+        print(f"\n--- Message preview (for {first}) ---")
+        print(MESSAGE.format(name=first, fee=FEE, deadline=deadline))
+        print("--- end of preview ---")
+    print("\nPreview only: nothing was opened, sent or saved.")
 
 
 def main():
@@ -506,13 +727,23 @@ def main():
     )
     parser.add_argument("--batch", type=int, default=BATCH_LIMIT,
                         help=f"Contacts to process this run (default {BATCH_LIMIT}).")
+    parser.add_argument("--preview", action="store_true",
+                        help="Dry run: show who would be messaged and the message text.")
+    parser.add_argument("--retry-pending", action="store_true",
+                        help="Only retry contacts left Pending.")
+    parser.add_argument("--skip-pending", action="store_true",
+                        help="Only message new contacts; do not retry Pending ones.")
     parser.add_argument("--debug", action="store_true",
                         help="Print what the send detector sees every few seconds.")
     args = parser.parse_args()
     DEBUG = args.debug
 
     try:
-        if args.resolve or args.report:
+        if args.preview:
+            preview(args.file, max(1, args.batch))
+        elif args.retry_pending:
+            retry_pending(max(1, args.batch), load_contacts_for_report(args.file))
+        elif args.resolve or args.report:
             STATE.mkdir(exist_ok=True)
             contacts = load_contacts_for_report(args.file)
             with closing(sqlite3.connect(STATE / "outreach.db")) as db:
@@ -524,10 +755,11 @@ def main():
             if report_path:
                 print(f"Report saved to {report_path}")
         else:
-            run(args.file, args.setup, max(1, args.batch))
+            run(args.file, args.setup, max(1, args.batch),
+                include_pending=not args.skip_pending)
     except KeyboardInterrupt:
         print("\nStopped. Any open draft stays Pending in the log.")
-    except (OSError, ValueError, Error) as exc:
+    except (OSError, ValueError, sqlite3.Error, Error) as exc:
         parser.exit(1, f"{exc}\n")
 
 

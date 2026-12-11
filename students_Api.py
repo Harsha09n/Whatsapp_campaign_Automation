@@ -3,7 +3,8 @@
 import argparse
 import csv
 import re
-from datetime import date, datetime, timedelta
+from contextlib import closing
+from datetime import date, datetime
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 import sqlite3
@@ -20,11 +21,14 @@ DAILY_LIMIT = 30
 BATCH_LIMIT = 10
 SEND_DELAY = 6
 
+FEE = "₹999"            # confirm this matches the real fee
+DEADLINE = "09.12.2026"  # set the real deadline
+
 MESSAGE = """Dear {name},
 
-We are pleased to inform you that your profile has been shortlisted for a 1-month remote internship opportunity at Exposys Data Labs based on our academic criteria.
+Exposys Data Labs is offering a 1-month remote internship program, and we would like to invite you to apply.
 
-Upon completing the initial 1-month period, your performance will be evaluated, and top-performing candidates will advance to the next interview round for extended roles.
+After the initial 1-month period, your performance will be evaluated, and top-performing candidates may be considered for the next interview round for extended roles.
 
 Program Highlights:
 - Hands-on Project Access & Technical Support
@@ -32,7 +36,7 @@ Program Highlights:
 - Verified Internship E-Certificate
 - Flexible Work-From-Home Schedule
 
-To confirm your slot, a one-time registration fee of ₹1,000 applies.
+A one-time registration fee of {fee} applies.
 
 Apply Online: https://exposysdata.in/registration.php
 Application Deadline: {deadline}
@@ -64,28 +68,26 @@ WAIT_FOR_SEND = r"""({previous, message}) => {
 
 def normalize_phone(raw):
     """Return a WhatsApp phone number as digits, with no leading '+'."""
-    if not isinstance(raw, str):
-        raw = str(raw)
-
-    value = raw.strip()
+    if raw is None:
+        raise ValueError("Phone number cannot be empty.")
+    # Excel stores numbers as floats (9876543210.0); convert before str().
+    if isinstance(raw, float) and raw.is_integer():
+        raw = int(raw)
+    value = str(raw).strip()
     if not value:
         raise ValueError("Phone number cannot be empty.")
 
-    # Permit only digits and common phone-number separators.
     if not re.fullmatch(r"\+?[0-9\s().-]+", value):
         raise ValueError("Use digits, an optional leading '+', and phone-number separators only.")
 
     digits = re.sub(r"\D", "", value)
 
-    # Indian mobile number without country code.
-    if re.fullmatch(r"[6-9]\d{9}", digits):
+    if re.fullmatch(r"[6-9]\d{9}", digits):          # 10-digit Indian mobile
         return "91" + digits
-
-    # Indian mobile number with country code, with or without '+'.
-    if re.fullmatch(r"91[6-9]\d{9}", digits):
+    if re.fullmatch(r"0[6-9]\d{9}", digits):         # with trunk prefix 0
+        return "91" + digits[1:]
+    if re.fullmatch(r"91[6-9]\d{9}", digits):        # with country code
         return digits
-
-    # International number: '+' is required to distinguish it from a local number.
     if value.startswith("+") and re.fullmatch(r"[1-9]\d{7,14}", digits):
         return digits
 
@@ -99,7 +101,7 @@ def read_contacts(path):
     workbook = load_workbook(path, read_only=True, data_only=True)
     try:
         rows = workbook.worksheets[0].values
-        headers = [str(value).strip().lower() for value in next(rows, ())]
+        headers = [str(value or "").strip().lower() for value in next(rows, ())]
         name_index = next(
             (headers.index(label) for label in ("name", "student name", "full name")
              if label in headers),
@@ -113,16 +115,20 @@ def read_contacts(path):
         )
         if name_index is None or phone_index is None:
             raise ValueError("The first worksheet needs Name and Phone Number columns.")
+
+        def cell(row, index):
+            return row[index] if index < len(row) else None
+
         contacts = {}
         for row_number, row in enumerate(rows, 2):
-            name = str(row[name_index] or "").strip()
-            phone = row[phone_index]
+            name = str(cell(row, name_index) or "").strip()
+            phone = cell(row, phone_index)
             if not name and phone is None:
                 continue
             try:
                 if not name:
                     raise ValueError("Student name is required.")
-                normalized = normalize_phone(str(phone or ""))
+                normalized = normalize_phone(phone)
             except ValueError as exc:
                 print(f"Skipping Excel row {row_number}. {exc}")
                 continue
@@ -159,7 +165,6 @@ def export_report(db):
                 "SELECT name, phone, day, status, sent_at FROM outreach ORDER BY day, rowid"
             )
             for name, phone, day, status, sent_at in rows:
-                # Escape names that Excel could interpret as formulas.
                 if name and name.lstrip().startswith(("=", "+", "-", "@")):
                     name = "'" + name
                 writer.writerow([name, phone, day, status, sent_at])
@@ -216,24 +221,21 @@ def run(path, setup):
                 page.goto("https://web.whatsapp.com", wait_until="domcontentloaded")
                 input("Sign in to WhatsApp Web, wait for your chats, then press Enter here. ")
                 return
-            with sqlite3.connect(STATE / "outreach.db") as db:
+            with closing(sqlite3.connect(STATE / "outreach.db")) as db:
                 initialize_report(db)
                 export_report(db)
                 sent = 0
                 for phone, name in contacts.items():
                     if sent >= BATCH_LIMIT:
                         break
-                    today = date.today()
-                    result = reserve(db, phone, today.isoformat(), name)
+                    result = reserve(db, phone, date.today().isoformat(), name)
                     if result == "skip":
                         continue
                     if result == "limit":
-                        print("The daily limit of 30 has been reached.")
+                        print(f"The daily limit of {DAILY_LIMIT} has been reached.")
                         break
                     export_report(db)
-                    message = MESSAGE.format(
-                        name=name, deadline=f"{today + timedelta(days=1):%d.%m.%Y}"
-                    )
+                    message = MESSAGE.format(name=name, fee=FEE, deadline=DEADLINE)
                     suffix = phone[-4:]
                     print(f"Draft {sent + 1}/{BATCH_LIMIT} for {name} (ending {suffix}).")
                     try:
@@ -266,7 +268,7 @@ def main():
     try:
         if args.report:
             STATE.mkdir(exist_ok=True)
-            with sqlite3.connect(STATE / "outreach.db") as db:
+            with closing(sqlite3.connect(STATE / "outreach.db")) as db:
                 initialize_report(db)
                 export_report(db)
         else:

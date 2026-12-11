@@ -2,12 +2,27 @@
 
 import argparse
 from contextlib import closing
+from datetime import date
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import sqlite3
 from urllib.parse import urlsplit
 
-from students_Api import STATE, normalize_phone
+from students_batch import (
+    DAILY_LIMIT,
+    STATE,
+    initialize_report,
+    normalize_phone,
+    resolve_pending,
+)
+
+ROUTES = {
+    "/": "GET",
+    "/health": "GET",
+    "/students/validate": "POST",
+    "/reports/outreach": "GET",
+    "/reports/outreach/resolve": "POST",
+}
 
 
 class OutreachHandler(BaseHTTPRequestHandler):
@@ -26,23 +41,16 @@ class OutreachHandler(BaseHTTPRequestHandler):
         return urlsplit(self.path).path.rstrip("/") or "/"
 
     def route_error(self, path):
-        routes = {
-            "/": "GET",
-            "/health": "GET",
-            "/students/validate": "POST",
-            "/reports/outreach": "GET",
-        }
-
-        if path in routes:
+        if path in ROUTES:
             self.respond(
                 405,
                 {
                     "error": "Method not allowed.",
                     "method": self.command,
                     "path": path,
-                    "expected_method": routes[path],
+                    "expected_method": ROUTES[path],
                 },
-                allow=routes[path],
+                allow=ROUTES[path],
             )
         else:
             self.respond(
@@ -51,9 +59,39 @@ class OutreachHandler(BaseHTTPRequestHandler):
                     "error": "Endpoint not found.",
                     "method": self.command,
                     "path": path,
-                    "available_endpoints": routes,
+                    "available_endpoints": ROUTES,
                 },
             )
+
+    def read_json(self):
+        """Return the parsed JSON object, or None after sending an error."""
+        if self.headers.get_content_type() != "application/json":
+            self.respond(415, {"error": "Use Content-Type: application/json."})
+            return None
+
+        try:
+            size = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            self.respond(400, {"error": "Invalid Content-Length."})
+            return None
+
+        if size < 1 or size > 8192:
+            self.respond(
+                400 if size < 1 else 413,
+                {"error": "Expected 1 to 8192 JSON bytes."},
+            )
+            return None
+
+        try:
+            data = json.loads(self.rfile.read(size))
+        except (ValueError, UnicodeError):
+            self.respond(400, {"error": "Invalid JSON."})
+            return None
+
+        if not isinstance(data, dict):
+            self.respond(400, {"error": "Provide a JSON object."})
+            return None
+        return data
 
     def do_GET(self):
         path = self.request_path()
@@ -63,11 +101,7 @@ class OutreachHandler(BaseHTTPRequestHandler):
                 200,
                 {
                     "service": "Student Outreach API",
-                    "endpoints": [
-                        "GET /health",
-                        "POST /students/validate",
-                        "GET /reports/outreach",
-                    ],
+                    "endpoints": [f"{method} {route}" for route, method in ROUTES.items()],
                 },
             )
         elif path == "/health":
@@ -79,35 +113,16 @@ class OutreachHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = self.request_path()
-        if path != "/students/validate":
+        if path == "/students/validate":
+            self.validate_student()
+        elif path == "/reports/outreach/resolve":
+            self.resolve_report()
+        else:
             self.route_error(path)
-            return
 
-        if self.headers.get_content_type() != "application/json":
-            self.respond(415, {"error": "Use Content-Type: application/json."})
-            return
-
-        try:
-            size = int(self.headers.get("Content-Length", "0"))
-        except ValueError:
-            self.respond(400, {"error": "Invalid Content-Length."})
-            return
-
-        if size < 1 or size > 8192:
-            self.respond(
-                400 if size < 1 else 413,
-                {"error": "Expected 1 to 8192 JSON bytes."},
-            )
-            return
-
-        try:
-            data = json.loads(self.rfile.read(size))
-        except (ValueError, UnicodeError):
-            self.respond(400, {"error": "Invalid JSON."})
-            return
-
-        if not isinstance(data, dict):
-            self.respond(400, {"error": "Provide a JSON object."})
+    def validate_student(self):
+        data = self.read_json()
+        if data is None:
             return
 
         name = data.get("name")
@@ -117,8 +132,8 @@ class OutreachHandler(BaseHTTPRequestHandler):
             self.respond(422, {"error": "Student name is required."})
             return
 
-        if type(phone) not in (str, int):
-            self.respond(422, {"error": "Provide the phone as text or an integer."})
+        if type(phone) not in (str, int, float):
+            self.respond(422, {"error": "Provide the phone as text or a number."})
             return
 
         try:
@@ -127,15 +142,43 @@ class OutreachHandler(BaseHTTPRequestHandler):
             self.respond(422, {"error": str(exc)})
             return
 
-        self.respond(
-            200,
-            {"name": name.strip(), "phone": normalized, "valid": True},
-        )
+        self.respond(200, {"name": name.strip(), "phone": normalized, "valid": True})
+
+    def resolve_report(self):
+        """Settle pending rows. Body: {"action": "sent"} or {"action": "unsent"}."""
+        data = self.read_json()
+        if data is None:
+            return
+
+        action = data.get("action")
+        if action not in ("sent", "unsent"):
+            self.respond(422, {"error": "action must be 'sent' or 'unsent'."})
+            return
+
+        STATE.mkdir(exist_ok=True)
+        try:
+            with closing(sqlite3.connect(STATE / "outreach.db")) as db:
+                initialize_report(db)
+                count = resolve_pending(db, action)
+        except sqlite3.Error:
+            self.respond(503, {"error": "The outreach database could not be updated."})
+            return
+
+        self.respond(200, {"action": action, "resolved": count})
 
     def outreach_report(self):
+        today = date.today().isoformat()
+        empty = {
+            "sent": 0,
+            "pending": 0,
+            "failed": 0,
+            "today": 0,
+            "daily_limit": DAILY_LIMIT,
+            "records": [],
+        }
         database_path = STATE / "outreach.db"
         if not database_path.is_file():
-            self.respond(200, {"sent": 0, "pending": 0, "records": []})
+            self.respond(200, empty)
             return
 
         try:
@@ -164,6 +207,9 @@ class OutreachHandler(BaseHTTPRequestHandler):
             {
                 "sent": sum(row["status"] == "sent" for row in records),
                 "pending": sum(row["status"] == "pending" for row in records),
+                "failed": sum(row["status"] == "failed" for row in records),
+                "today": sum(row["day"] == today for row in records),
+                "daily_limit": DAILY_LIMIT,
                 "records": records,
             },
         )

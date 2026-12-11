@@ -1,86 +1,81 @@
 # WhatsApp Student Outreach
 
-Two small tools that prepare internship outreach drafts for WhatsApp. In both,
-**you check each draft and click Send yourself**.
+Two Python tools for preparing internship outreach drafts in WhatsApp. In both tools, **you review the recipient and message, then click Send yourself**.
 
-| Tool | Use it for | Needs |
-|------|------------|-------|
-| `students_auto.py` | One recipient at a time, opened in your default browser | Python 3 only |
-| `students_batch.py` | A list of students from Excel, with send detection and a report | Python 3, `playwright`, `openpyxl` |
+| Script | Purpose | Requirements |
+|---|---|---|
+| `students_auto.py` | Prepare a draft for one recipient in your default browser | Python 3 |
+| `students_Api.py` | Read contacts from Excel, detect manual sends, and generate an outreach report | Python 3, Playwright, openpyxl, Microsoft Edge |
 
-## Tool 1: single recipient (`students_auto.py`)
+## Single recipient
 
-1. Install Python 3 if needed.
-2. Extract the ZIP and open the project folder in PowerShell.
-3. Run `py students_auto.py`. If the Python launcher is unavailable, try `python students_auto.py`.
-4. Enter the student name and WhatsApp number. Use 10 digits for an Indian mobile number, or include the country code with a leading plus sign.
-5. The script sets the application deadline to tomorrow and opens the prefilled draft in your default browser. If prompted, continue to WhatsApp and sign in.
-6. Check the recipient and message, then click Send manually.
+Open PowerShell in the project folder and run:
 
-If the browser fails to open, paste the printed link into your browser.
-Edit the `MESSAGE` constant in the script to change the message text.
+```powershell
+py .\students_auto.py
+```
 
-## Tool 2: batch from Excel (`students_batch.py`)
+Enter the student's name and WhatsApp number. Use a 10-digit Indian mobile number or an international number with a leading `+`. The script sets the application deadline to tomorrow and opens the draft in your default browser. If the browser fails to open, paste the printed link into your browser.
 
-For each student, a fresh browser window opens with the draft. You click Send,
-the script detects the send, records it, closes the browser and loads the next
-student. Contacts that could not be confirmed stay **Pending** and are retried
-on the next run.
+Edit `MESSAGE` in the script to change the outreach text.
+
+## Batch outreach from Excel
 
 ### Setup
-```
-pip install -r requirements.txt
-python students_batch.py --setup
-```
-A browser opens. Scan the QR code, wait for your chats to load, then press Enter.
-It uses Microsoft Edge by default; change `BROWSER_CHANNEL` in the script to
-`"chrome"` to use Chrome.
 
-### Your Excel file
-The first row of a sheet should have a name column and a phone column
-(for example `Name` and `Phone Number`). Other common spellings such as
-`Student Name`, `Mobile` or `WhatsApp Number` are also recognised.
-
-### Commands
-```
-python students_batch.py --preview --file students.xlsx        # dry run, nothing is opened or sent
-python students_batch.py --file students.xlsx                  # run a batch (Pending first)
-python students_batch.py --file students.xlsx --batch 5        # smaller batch
-python students_batch.py --file students.xlsx --skip-pending   # only new contacts
-python students_batch.py --retry-pending                       # only Pending contacts
-python students_batch.py --report --file students.xlsx         # rebuild the Excel report
-python students_batch.py --resolve sent                        # mark every Pending row as sent
-python students_batch.py --resolve unsent                      # delete Pending rows so they are retried
-python students_batch.py --file students.xlsx --debug          # show what the send detector sees
+```powershell
+py -m pip install -r requirements.txt
+py .\students_Api.py --setup
 ```
 
-### Extra tools
+Scan the WhatsApp Web QR code, wait for your chats to load, and press Enter in PowerShell. The batch uses Microsoft Edge by default. To use Chrome, set `BROWSER_CHANNEL` to `"chrome"`.
+
+### Prepare the workbook
+
+Use one student per row with `Name` and `Phone Number` columns. The script also accepts common headers such as `Student Name`, `Mobile`, and `WhatsApp Number`. Format the phone column as **Text** to preserve a leading `+`.
+
+### Preview and run
+
+```powershell
+py .\students_Api.py --preview --file students.xlsx
+py .\students_Api.py --file students.xlsx
+py .\students_Api.py --file students.xlsx --batch 5
 ```
-python verify_pending.py                  # open Pending chats and mark them Sent if the message is already there
-python clear_failed.py [--pending]        # remove Failed (and optionally Pending) rows, with a backup
-python outreach_api.py --port 8000        # local JSON API (127.0.0.1 only)
-python -m unittest test_outreach_api -v   # tests
-```
 
-### Output
-`Student_Outreach_Report.xlsx` lists every contact with a colour-coded status:
-Sent, Pending, Failed, or To Be Sent. Keep it closed in Excel while a batch
-runs. If it is locked, the script saves `Student_Outreach_Report_latest.xlsx`.
+The preview lists eligible contacts and shows a sample message. During a batch, the script opens one draft at a time. After you click **Send**, it checks for the outgoing message and updates the report. A send it cannot confirm stays **Pending**.
 
-### Limits and safety
-- The daily limit is 30 contacts and a run handles at most 10. Change
-  `DAILY_LIMIT` and `BATCH_LIMIT` in the script.
-- The application deadline in each message is the run date plus `DEADLINE_DAYS` (2).
-- If chats stop loading or WhatsApp shows a restriction notice, the batch stops.
-  Wait before trying again.
-- Only message students who have agreed to hear from you.
+### Manage pending contacts and reports
 
-## Files
-- `students_auto.py`: single-recipient tool.
-- `students_batch.py`: batch tool.
-- `verify_pending.py`, `clear_failed.py`: maintenance tools.
-- `outreach_api.py`, `test_outreach_api.py`: local API and its tests.
-- `requirements.txt`: dependencies.
+| Command | What it does |
+|---|---|
+| `py .\students_Api.py --file students.xlsx --skip-pending` | Process new contacts only |
+| `py .\students_Api.py --retry-pending` | Process pending contacts only |
+| `py .\students_Api.py --report --file students.xlsx` | Rebuild the Excel report |
+| `py .\students_Api.py --resolve sent` | Mark every pending record as sent |
+| `py .\students_Api.py --resolve unsent` | Remove pending records from the tracking log so they become eligible again |
+| `py .\students_Api.py --file students.xlsx --debug` | Show send detection details |
 
-Student data, reports and the WhatsApp login session are git-ignored.
-Never commit them.
+Check the corresponding WhatsApp chats before using either `--resolve` command. Both apply to **every** pending record.
+
+### Report and limits
+
+`Student_Outreach_Report.xlsx` shows each contact's status: **Sent**, **Pending**, **Failed**, or **To Be Sent**. If Excel has the report open, the script tries to save `Student_Outreach_Report_latest.xlsx` instead.
+
+- The default limits are 10 contacts per run and 30 per day.
+- The batch application deadline defaults to the run date plus two days.
+- If chats repeatedly fail to load or WhatsApp shows a restriction notice, the batch stops.
+- Only contact students who have agreed to receive outreach.
+
+## Maintenance and API testing
+
+| Command | What it does |
+|---|---|
+| `py .\verify_pending.py` | Check pending chats and record messages already sent |
+| `py .\clear_failed.py` | Back up and remove failed records |
+| `py .\clear_failed.py --pending` | Include pending records in the cleanup |
+| `py .\outreach_api.py --port 8000` | Start the local JSON API on `127.0.0.1:8000` |
+| `py -m unittest test_outreach_api -v` | Run the API tests |
+
+## GitHub
+
+Keep student workbooks, generated reports, the tracking database, and the WhatsApp browser session on your computer. Check `git diff --cached --name-only` before committing to make sure only project source files are staged.

@@ -10,7 +10,7 @@ import re
 import sqlite3
 import time
 from contextlib import closing
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from urllib.parse import urlencode
@@ -31,7 +31,7 @@ SEND_TIMEOUT = 180      # seconds to wait for you to click Send
 BROWSER_CHANNEL = "msedge"   # use "chrome" if you prefer Chrome
 
 FEE = "₹999"            # confirm this matches the real fee
-DEADLINE = "09.12.2026"  # set the real deadline (DD.MM.YYYY)
+DEADLINE_DAYS = 2       # application deadline = run date + this many days
 
 MESSAGE = """Dear {name},
 
@@ -192,6 +192,11 @@ def load_contacts_for_report(path):
     except Exception as exc:
         print(f"Input file not read ({exc}). The report will list logged records only.")
         return None
+
+
+def current_deadline():
+    """Application deadline shown in messages: run date + DEADLINE_DAYS (DD.MM.YYYY)."""
+    return f"{date.today() + timedelta(days=DEADLINE_DAYS):%d.%m.%Y}"
 
 
 # ----------------------------------------------------------------- database
@@ -387,6 +392,8 @@ def run(path, setup, batch):
                 close_browser(context)
             return
 
+        deadline = current_deadline()
+        print(f"Application deadline in messages: {deadline}")
         contacts = read_contacts(path)
         if not contacts:
             print("No valid contacts found.")
@@ -406,7 +413,7 @@ def run(path, setup, batch):
                     print(f"The daily limit of {DAILY_LIMIT} has been reached.")
                     break
                 export_report(db, contacts)
-                message = MESSAGE.format(name=name, fee=FEE, deadline=DEADLINE)
+                message = MESSAGE.format(name=name, fee=FEE, deadline=deadline)
                 print(f"\nDraft {sent + 1}/{batch} for {name} (ending {phone[-4:]}).")
 
                 status = "pending"

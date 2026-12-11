@@ -1,7 +1,9 @@
-"""Open up to ten WhatsApp drafts, one at a time, for manual sending."""
+"""Open WhatsApp drafts one at a time for manual sending, with console confirmation."""
 
 import argparse
 import csv
+import ctypes
+import msvcrt
 import re
 from contextlib import closing
 from datetime import date, datetime
@@ -53,15 +55,13 @@ OUTGOING = """() => [...document.querySelectorAll('.message-out')].map(
         || bubble.querySelector('[data-id]')?.getAttribute('data-id')
 ).filter(Boolean)"""
 
-WAIT_FOR_SEND = r"""({previous, message}) => {
+WAIT_FOR_SEND = r"""({previous, marker}) => {
     const normalize = text => text.replace(/\s+/g, ' ').trim();
     return [...document.querySelectorAll('.message-out')].some(bubble => {
         const id = bubble.closest('[data-id]')?.getAttribute('data-id')
             || bubble.querySelector('[data-id]')?.getAttribute('data-id');
         if (!id || previous.includes(id)) return false;
-        return [...bubble.querySelectorAll('.selectable-text')].some(
-            content => normalize(content.innerText) === normalize(message)
-        );
+        return normalize(bubble.innerText).includes(marker);
     });
 }"""
 
@@ -225,19 +225,80 @@ def reserve(db, phone, day, name):
     return "ready"
 
 
-def send_manually(page, phone, message):
+def resolve_pending(db, action):
+    """Settle rows left 'pending' after an unverified send.
+
+    action='sent'   -> mark them sent (you sent them manually)
+    action='unsent' -> delete them so they can be retried
+    """
+    with db:
+        if action == "sent":
+            cursor = db.execute(
+                "UPDATE outreach SET status = 'sent', sent_at = ? WHERE status = 'pending'",
+                (datetime.now().astimezone().isoformat(timespec="seconds"),),
+            )
+        elif action == "unsent":
+            cursor = db.execute("DELETE FROM outreach WHERE status = 'pending'")
+        else:
+            raise ValueError("action must be 'sent' or 'unsent'.")
+    return cursor.rowcount
+
+
+def focus_console():
+    """Best effort: bring the console window to the front and beep."""
+    print("\a", end="", flush=True)
+    try:
+        hwnd = ctypes.windll.kernel32.GetConsoleWindow()
+        if hwnd:
+            ctypes.windll.user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+            ctypes.windll.user32.SetForegroundWindow(hwnd)
+    except Exception:
+        pass
+
+
+def flush_keys():
+    while msvcrt.kbhit():
+        msvcrt.getwch()
+
+
+def open_draft(page, phone, message):
     query = urlencode({"phone": phone, "text": message})
     page.goto(f"https://web.whatsapp.com/send?{query}", wait_until="domcontentloaded")
     composer = page.locator('footer [contenteditable="true"]').last
     composer.wait_for(state="visible", timeout=90_000)
-    previous = page.evaluate(OUTGOING)
-    print("Review the draft and click Send in WhatsApp.", flush=True)
-    page.wait_for_function(
-        WAIT_FOR_SEND, arg={"previous": previous, "message": message}, timeout=180_000
-    )
+    page.wait_for_timeout(2000)  # let the chat history finish loading
+    return page.evaluate(OUTGOING)
 
 
-def run(path, setup):
+def wait_for_send(page, previous, name, timeout=180):
+    """Return when a new message to this person appears, or when you press a
+    key in the console, or after the timeout. Never decides 'sent' by itself."""
+    marker = " ".join(f"Dear {name},".split())
+    flush_keys()
+    for _ in range(timeout):
+        try:
+            if page.evaluate(WAIT_FOR_SEND, {"previous": previous, "marker": marker}):
+                print("Send detected.")
+                break
+        except Error:
+            pass
+        if msvcrt.kbhit():
+            flush_keys()
+            break
+        page.wait_for_timeout(1000)
+    focus_console()
+
+
+def confirm_sent(name):
+    while True:
+        answer = input(f"Did you send the message to {name}? [y = yes, n = no, q = quit]: ")
+        answer = answer.strip().lower()
+        if answer in ("y", "n", "q"):
+            return answer
+        print("Please type y, n or q.")
+
+
+def run(path, setup, batch):
     contacts = {} if setup else read_contacts(path)
     if not setup and not contacts:
         print("No valid contacts found.")
@@ -245,7 +306,7 @@ def run(path, setup):
     STATE.mkdir(exist_ok=True)
     with sync_playwright() as playwright:
         context = playwright.chromium.launch_persistent_context(
-            str(STATE / "browser"), headless=False
+            str(STATE / "browser"), channel="msedge", headless=False, viewport=None
         )
         try:
             page = context.pages[0] if context.pages else context.new_page()
@@ -258,7 +319,7 @@ def run(path, setup):
                 export_report(db)
                 sent = 0
                 for phone, name in contacts.items():
-                    if sent >= BATCH_LIMIT:
+                    if sent >= batch:
                         break
                     result = reserve(db, phone, date.today().isoformat(), name)
                     if result == "skip":
@@ -269,24 +330,41 @@ def run(path, setup):
                     export_report(db)
                     message = MESSAGE.format(name=name, fee=FEE, deadline=DEADLINE)
                     suffix = phone[-4:]
-                    print(f"Draft {sent + 1}/{BATCH_LIMIT} for {name} (ending {suffix}).")
+                    print(f"\nDraft {sent + 1}/{batch} for {name} (ending {suffix}).")
+
                     try:
-                        send_manually(page, phone, message)
+                        previous = open_draft(page, phone, message)
                     except Error:
-                        print("Send could not be verified. The batch stopped.")
-                        print(f"The number ending {suffix} is held to prevent a duplicate.")
-                        break
-                    with db:
-                        db.execute(
-                            "UPDATE outreach SET status = 'sent', sent_at = ? WHERE phone = ?",
-                            (datetime.now().astimezone().isoformat(timespec="seconds"), phone),
-                        )
-                    export_report(db)
-                    sent += 1
-                    print(f"Detected {sent} manual send(s) this run.")
-                    if sent < BATCH_LIMIT:
-                        time.sleep(SEND_DELAY)
-                print(f"Manual sends detected this run: {sent}")
+                        print("The chat did not load. Skipping this number.")
+                        with db:
+                            db.execute("DELETE FROM outreach WHERE phone = ?", (phone,))
+                        export_report(db)
+                        continue
+
+                    print("Click Send in WhatsApp. I will bring you back here when it is sent.")
+                    wait_for_send(page, previous, name)
+                    answer = confirm_sent(name)
+
+                    if answer == "y":
+                        with db:
+                            db.execute(
+                                "UPDATE outreach SET status = 'sent', sent_at = ? WHERE phone = ?",
+                                (datetime.now().astimezone().isoformat(timespec="seconds"), phone),
+                            )
+                        export_report(db)
+                        sent += 1
+                        print(f"Recorded {sent}/{batch}.")
+                        if sent < batch:
+                            time.sleep(SEND_DELAY)
+                    else:
+                        with db:
+                            db.execute("DELETE FROM outreach WHERE phone = ?", (phone,))
+                        export_report(db)
+                        if answer == "q":
+                            print("Stopped. Unsent numbers are free to retry.")
+                            break
+                        print("Not sent. It will be offered again on the next run.")
+                print(f"\nSends recorded this run: {sent}")
         finally:
             context.close()
 
@@ -296,15 +374,28 @@ def main():
     parser.add_argument("--file", type=Path, default=DEFAULT_EXCEL)
     parser.add_argument("--setup", action="store_true", help="Sign in to WhatsApp Web once.")
     parser.add_argument("--report", action="store_true", help="Regenerate the CSV report.")
+    parser.add_argument(
+        "--resolve", choices=["sent", "unsent"],
+        help="Settle pending rows: 'sent' marks them sent, 'unsent' deletes them for retry.",
+    )
+    parser.add_argument("--batch", type=int, default=BATCH_LIMIT,
+                        help=f"Drafts to open this run (default {BATCH_LIMIT}).")
     args = parser.parse_args()
     try:
-        if args.report:
+        if args.resolve:
+            STATE.mkdir(exist_ok=True)
+            with closing(sqlite3.connect(STATE / "outreach.db")) as db:
+                initialize_report(db)
+                count = resolve_pending(db, args.resolve)
+                export_report(db)
+            print(f"{count} pending row(s) resolved as '{args.resolve}'.")
+        elif args.report:
             STATE.mkdir(exist_ok=True)
             with closing(sqlite3.connect(STATE / "outreach.db")) as db:
                 initialize_report(db)
                 export_report(db)
         else:
-            run(args.file, args.setup)
+            run(args.file, args.setup, max(1, args.batch))
     except KeyboardInterrupt:
         print("\nStopped. Any open draft remains held in the local log.")
     except (OSError, ValueError, Error) as exc:

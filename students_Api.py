@@ -65,6 +65,15 @@ WAIT_FOR_SEND = r"""({previous, message}) => {
     });
 }"""
 
+NAME_LABELS = {
+    "name", "student name", "students name", "full name", "candidate name",
+}
+PHONE_LABELS = {
+    "phone number", "phone", "phone no", "contact number", "contact no",
+    "contact", "mobile number", "mobile", "mobile no", "whatsapp number",
+    "whatsapp no", "whatsapp",
+}
+
 
 def normalize_phone(raw):
     """Return a WhatsApp phone number as digits, with no leading '+'."""
@@ -97,43 +106,66 @@ def normalize_phone(raw):
     )
 
 
+def clean_header(value):
+    text = str(value or "").replace("\u00a0", " ").lower()
+    text = re.sub(r"[_\-.]+", " ", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def find_columns(row):
+    headers = [clean_header(v) for v in row]
+    name_index = next((i for i, h in enumerate(headers) if h in NAME_LABELS), None)
+    phone_index = next((i for i, h in enumerate(headers) if h in PHONE_LABELS), None)
+    # Looser fallback: header merely contains the keyword.
+    if name_index is None:
+        name_index = next((i for i, h in enumerate(headers) if "name" in h), None)
+    if phone_index is None:
+        phone_index = next(
+            (i for i, h in enumerate(headers)
+             if any(k in h for k in ("phone", "mobile", "whatsapp", "contact"))),
+            None,
+        )
+    return name_index, phone_index
+
+
 def read_contacts(path):
     workbook = load_workbook(path, read_only=True, data_only=True)
     try:
-        rows = workbook.worksheets[0].values
-        headers = [str(value or "").strip().lower() for value in next(rows, ())]
-        name_index = next(
-            (headers.index(label) for label in ("name", "student name", "full name")
-             if label in headers),
-            None,
-        )
-        phone_index = next(
-            (headers.index(label) for label in
-             ("phone number", "phone", "contact_number", "contact number", "mobile number")
-             if label in headers),
-            None,
-        )
-        if name_index is None or phone_index is None:
-            raise ValueError("The first worksheet needs Name and Phone Number columns.")
+        seen = []
+        for sheet in workbook.worksheets:
+            rows = list(sheet.values)
+            for header_row, row in enumerate(rows[:10]):
+                name_index, phone_index = find_columns(row)
+                if name_index is None or phone_index is None:
+                    if any(v is not None for v in row):
+                        seen.append(f"{sheet.title!r} row {header_row + 1}: "
+                                    f"{[v for v in row if v is not None]}")
+                    continue
 
-        def cell(row, index):
-            return row[index] if index < len(row) else None
+                def cell(r, i):
+                    return r[i] if i < len(r) else None
 
-        contacts = {}
-        for row_number, row in enumerate(rows, 2):
-            name = str(cell(row, name_index) or "").strip()
-            phone = cell(row, phone_index)
-            if not name and phone is None:
-                continue
-            try:
-                if not name:
-                    raise ValueError("Student name is required.")
-                normalized = normalize_phone(phone)
-            except ValueError as exc:
-                print(f"Skipping Excel row {row_number}. {exc}")
-                continue
-            contacts.setdefault(normalized, name)
-        return contacts
+                contacts = {}
+                for row_number, data in enumerate(rows[header_row + 1:], header_row + 2):
+                    name = str(cell(data, name_index) or "").strip()
+                    phone = cell(data, phone_index)
+                    if not name and phone is None:
+                        continue
+                    try:
+                        if not name:
+                            raise ValueError("Student name is required.")
+                        normalized = normalize_phone(phone)
+                    except ValueError as exc:
+                        print(f"Skipping Excel row {row_number}. {exc}")
+                        continue
+                    contacts.setdefault(normalized, name)
+                print(f"Using sheet {sheet.title!r}, header on row {header_row + 1}.")
+                return contacts
+
+        raise ValueError(
+            "Could not find Name and Phone Number columns. Headers I saw:\n  "
+            + "\n  ".join(seen[:10] or ["(no non-empty rows found)"])
+        )
     finally:
         workbook.close()
 

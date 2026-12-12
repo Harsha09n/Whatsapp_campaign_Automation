@@ -1,0 +1,4 @@
+# students_auto.py needs only the Python standard library.
+# students_batch.py, outreach_api.py and the tests need:
+playwright>=1.40
+openpyxl>=3.1

@@ -1,0 +1,14 @@
+# WhatsApp login session, database, screenshots, backups
+.whatsapp_state/
+*.db            # new
+*.sqlite        # new
+
+# Student data and any old reports
+*.xlsx
+*.csv
+Student_Outreach_Report*
+
+# Python
+__pycache__/
+*.pyc
+.venv/
